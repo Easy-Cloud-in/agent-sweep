@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag override (default: v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to publish a release
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          TAG="v${VERSION}"
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          PUBLISH=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PUBLISH=true
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            PUBLISH=true
+          else
+            CHANGED=false
+            if [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              if git diff "$BEFORE_SHA" "$GITHUB_SHA" -- Cargo.toml 2>/dev/null | grep -qE '^[+-]version = '; then
+                CHANGED=true
+              fi
+            fi
+            HAS_RELEASE=false
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              HAS_RELEASE=true
+            fi
+            echo "Version: ${VERSION}; version changed in push: ${CHANGED}; release ${TAG} exists: ${HAS_RELEASE}"
+            if [ "$CHANGED" = "true" ] || [ "$HAS_RELEASE" = "false" ]; then
+              PUBLISH=true
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Publish release ${TAG}: ${PUBLISH}"
+
+      - name: Check version matches release tag
+        if: steps.gate.outputs.publish == 'true'
+        shell: bash
+        env:
+          TAG_NAME: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          if [ "$TAG_NAME" != "v$VERSION" ]; then
+            echo "::error::Release tag '$TAG_NAME' does not match Cargo.toml version 'v$VERSION'"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.gate.outputs.publish == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        if: steps.gate.outputs.publish == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        if: steps.gate.outputs.publish == 'true'
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        if: steps.gate.outputs.publish == 'true'
+        run: cargo test --locked
+
+      - name: Build release
+        if: steps.gate.outputs.publish == 'true'
+        run: cargo build --release --locked
+
+      - name: Package zip
+        if: steps.gate.outputs.publish == 'true'
+        shell: bash
+        env:
+          TAG_NAME: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG_NAME#v}"
+          PKG_NAME="agent-sweep-${VERSION}-linux-x86_64"
+          command -v zip >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zip)
+          mkdir -p "dist/${PKG_NAME}"
+          install -m 0755 target/release/sweep "dist/${PKG_NAME}/sweep"
+          cp README.md LICENSE "dist/${PKG_NAME}/"
+          (cd dist && zip -r "${PKG_NAME}.zip" "${PKG_NAME}")
+          (cd dist && sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256")
+          ls -lh dist
+
+      - name: Upload workflow artifact
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-sweep-linux-x86_64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+      - name: Create or update GitHub Release
+        if: steps.gate.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG_NAME#v}"
+          PKG_NAME="agent-sweep-${VERSION}-linux-x86_64"
+          FILES=("dist/${PKG_NAME}.zip" "dist/${PKG_NAME}.zip.sha256")
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG_NAME" "${FILES[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "agent-sweep $TAG_NAME" \
+              --generate-notes
+          fi

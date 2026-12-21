@@ -1,6 +1,17 @@
 # agent-sweep
 
-<img src="assets/agent-sweep-logo.svg" alt="agent-sweep logo" width="96" />
+<p align="center">
+  <img src="assets/agent-sweep-logo.svg" alt="agent-sweep logo" width="96">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Easy-Cloud-in/agent-sweep/releases"><img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-blue.svg"></a>
+  <a href="https://easy-cloud.in"><img alt="Author Sakar SR" src="https://img.shields.io/badge/author-Sakar%20SR-brightgreen.svg"></a>
+  <a href="https://easy-cloud.in"><img alt="Company easy-cloud.in" src="https://img.shields.io/badge/company-easy--cloud.in-orange.svg"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584.svg?logo=rust">
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-yellow.svg"></a>
+  <a href="https://github.com/Easy-Cloud-in/agent-sweep"><img alt="GitHub repository" src="https://img.shields.io/badge/GitHub-Easy--Cloud--in%2Fagent--sweep-181717.svg?logo=github"></a>
+</p>
 
 Inventory and safely clean the leftover caches, logs and temporary files that
 coding agents and editors leave behind. Command: **`sweep`**.
@@ -150,12 +161,19 @@ sudo install -m 0755 target/release/sweep /usr/local/bin/sweep
 The release helper (`make release VERSION=... [PUSH=1] [ALLOW_DIRTY=1]` or
 `scripts/release.sh <version|major|minor|patch> [--push] [--allow-dirty]`)
 refuses a dirty working tree by default, updates `Cargo.toml`, refreshes
-`Cargo.lock`, updates an optional README version badge, runs fmt/clippy/tests
-and a release build, verifies `sweep --version`, and commits
-`Release v<version>`. It only pushes when requested; it does not create tags.
+`Cargo.lock`, updates the README version badge, runs fmt/clippy/tests and a
+release build, verifies `sweep --version`, and commits
+`Release v<version>`. It only pushes when requested. Pushing triggers the
+Release workflow, which creates or updates the GitHub Release for
+`v<version>`.
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests, release build and a
-version smoke test on pushes and pull requests.
+version smoke test on pushes and pull requests. The Release workflow
+(`.github/workflows/release.yml`) publishes a GitHub Release when the version
+in `Cargo.toml` changes, when no release exists for the current version yet,
+on `v*` tags, or when manually dispatched. Each release includes
+`agent-sweep-<version>-linux-x86_64.zip` (binary, README and LICENSE) and its
+SHA-256 checksum, and also uploads them as a workflow artifact.
 
 ## Quick tour (read-only and planning)
 

@@ -147,9 +147,9 @@ fi
 if [ "$do_push" -eq 1 ]; then
     echo "Pushing ${branch} to origin..."
     git push origin HEAD
-    echo "Pushed ${branch} to origin."
+    echo "Pushed. GitHub Actions will run the Release workflow for v${new_version}."
 else
     echo "Committed Release v${new_version}."
-    echo "Push it with:"
+    echo "Push it to trigger the GitHub release:"
     echo "  git push origin ${branch}"
 fi
