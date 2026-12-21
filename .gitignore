@@ -1,14 +1,35 @@
-# agent-sweep local ignores
+# This file is read by git.
+#
+# Cargo.lock is intentionally NOT ignored: sweep is a binary crate and needs
+# reproducible builds.
 
-# Local planning documents are not published in git or release zips.
+# --- Rust / Cargo build output ---
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+/coverage/
+tarpaulin-report.html
+/dist/
+
+# --- OS / editor noise ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- Local design docs and plans (kept locally, not published) ---
 /plans/
 
-/target/
-**.rs.bk
-*.swp
-.DS_Store
+# --- Local secrets ---
 .env
 .env.*
 !.env.example
-.idea/
-.vscode/
+*.pem
+*.key
+*.p12
+*.pfx

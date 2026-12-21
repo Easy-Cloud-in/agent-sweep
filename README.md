@@ -79,8 +79,26 @@ cargo build --release
 ./target/release/sweep doctor
 ```
 
-Requires Rust 1.89 or newer (edition 2024). Install to `~/.local/bin` or
-`/usr/local/bin` with `cargo install --path .`, or copy the release binary.
+Requires Rust 1.89 or newer (edition 2024). A `Makefile` wraps the common
+tasks:
+
+```bash
+make build                    # cargo build --release --locked
+make test                     # cargo test --locked
+make check                    # fmt + clippy + tests
+make install                  # install sweep into ~/.local/bin
+make install PREFIX=/usr/local
+make release VERSION=patch    # bump version, test, build and commit release
+make clean
+```
+
+Or use the scripts directly:
+
+```bash
+./scripts/install.sh                          # installs into ~/.local/bin
+PREFIX=/usr/local ./scripts/install.sh        # custom prefix
+./scripts/release.sh patch --allow-dirty      # release helper
+```
 
 ## Quick tour (read-only and planning)
 
