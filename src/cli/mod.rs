@@ -10,17 +10,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use comfy_table::{ContentArrangement, Table, presets::UTF8_FULL};
 use serde::Serialize;
 use walkdir::WalkDir;
 
+use crate::cleanup::classify::{self, CleanupAction};
+use crate::cleanup::planner::{self, PlanOptions, RulePathInspection};
+use crate::cleanup::plans::{self, PlanEnvelope, StoreError};
 use crate::config::Config;
 use crate::env::Env;
 use crate::error::{exit_code, exit_with};
+use crate::mounts::MountTable;
 use crate::paths;
 use crate::proc;
-use crate::registry::{AgentDef, Registry, Risk};
+use crate::registry::{AgentDef, PathKind, Registry, Risk};
 use crate::scan;
-use crate::state::StateDir;
+use crate::state::{StateDir, StateError};
 use crate::util;
 
 #[derive(Parser, Debug)]
@@ -68,7 +73,7 @@ pub enum Command {
     Plugins,
     /// Rank directories by disk usage (read-only).
     Disk(DiskArgs),
-    /// Build a cleanup plan (not implemented yet; changes nothing).
+    /// Build and save a cleanup plan (changes no cleanup targets).
     Plan(PlanArgs),
     /// Preview or apply a reviewed cleanup plan (not implemented yet; changes nothing).
     Clean(CleanArgs),
@@ -213,12 +218,27 @@ pub fn run() -> ExitCode {
     }
 }
 
+fn identity_refusal(euid: u32, uid: u32) -> Option<String> {
+    if euid == 0 {
+        Some(
+            "Refusing to run as root. Run `sweep` as your normal user; APT commands are printed for manual sudo use."
+                .to_string(),
+        )
+    } else if euid != uid {
+        Some(format!(
+            "Refusing to run from a setuid/setgid process (effective uid {euid} != real uid {uid}). Run `sweep` directly as your normal user."
+        ))
+    } else {
+        None
+    }
+}
+
 fn dispatch(cli: &Cli) -> anyhow::Result<()> {
-    if rustix::process::geteuid().as_raw() == 0 {
-        return Err(exit_with(
-            exit_code::PRECONDITION,
-            "Refusing to run as root. Run `sweep` as your normal user; APT commands are printed for manual sudo use.",
-        ));
+    if let Some(message) = identity_refusal(
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getuid().as_raw(),
+    ) {
+        return Err(exit_with(exit_code::PRECONDITION, message));
     }
 
     match &cli.command {
@@ -227,7 +247,7 @@ fn dispatch(cli: &Cli) -> anyhow::Result<()> {
         Some(Command::Agents) => agents(cli),
         Some(Command::Plugins) => plugins(cli),
         Some(Command::Disk(args)) => disk(cli, args),
-        Some(Command::Plan(_)) => Err(not_implemented("plan")),
+        Some(Command::Plan(args)) => plan(cli, args),
         Some(Command::Clean(_)) => Err(not_implemented("clean")),
         Some(Command::Restore(_)) => Err(not_implemented("restore")),
         Some(Command::Quarantine { .. }) => Err(not_implemented("quarantine")),
@@ -244,8 +264,8 @@ fn not_implemented(command: &str) -> anyhow::Error {
     exit_with(
         exit_code::ERROR,
         format!(
-            "`{command}` is not implemented in this build yet. No files were changed. \
-             Read-only commands (inventory, agents, plugins, disk, doctor) are available."
+            "`{command}` is not implemented in this build yet. No cleanup targets were changed. \
+             Read-only commands, `plan`, `explain` and `config` are available."
         ),
     )
 }
@@ -256,6 +276,37 @@ fn load_env() -> anyhow::Result<Env> {
 
 fn load_registry() -> anyhow::Result<Registry> {
     Registry::load_embedded().map_err(|error| exit_with(exit_code::ERROR, error.to_string()))
+}
+
+fn store_error(error: StoreError) -> anyhow::Error {
+    let code = match &error {
+        StoreError::State(StateError::Locked { .. }) => exit_code::LOCKED,
+        StoreError::Stale(_) | StoreError::Invalid(_) => exit_code::STALE_PLAN,
+        StoreError::InvalidPlanId(_) => exit_code::USAGE,
+        _ => exit_code::ERROR,
+    };
+    exit_with(code, error.to_string())
+}
+
+fn state_lock_error(error: StateError) -> anyhow::Error {
+    let code = match &error {
+        StateError::Locked { .. } => exit_code::LOCKED,
+        _ => exit_code::PRECONDITION,
+    };
+    exit_with(code, error.to_string())
+}
+
+fn plan_error(error: planner::PlanError) -> anyhow::Error {
+    let code = match &error {
+        planner::PlanError::InvalidOptions(_) => exit_code::USAGE,
+        _ => exit_code::ERROR,
+    };
+    exit_with(code, error.to_string())
+}
+
+fn days_since_verified(verified_on: &str, today: jiff::civil::Date) -> Option<i64> {
+    let verified = verified_on.parse::<jiff::civil::Date>().ok()?;
+    Some(today.duration_since(verified).as_secs() / 86_400)
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +394,81 @@ fn agent_reports(detected: &[DetectedAgent]) -> Vec<AgentReport> {
         .collect()
 }
 
+#[derive(Serialize, Clone)]
+struct PathDetail {
+    path: String,
+    path_display: String,
+    exists: bool,
+    allocated_bytes: Option<u64>,
+    apparent_bytes: Option<u64>,
+    is_dir: Option<bool>,
+    is_symlink: Option<bool>,
+    disposition: String,
+}
+
+fn path_detail(inspection: &RulePathInspection) -> PathDetail {
+    let path = Path::new(&inspection.path);
+    let meta = if inspection.exists {
+        fs::symlink_metadata(path).ok()
+    } else {
+        None
+    };
+    let summary = meta.as_ref().map(|_| scan::size_of(path));
+    PathDetail {
+        path: inspection.path.clone(),
+        path_display: inspection.path_display.clone(),
+        exists: inspection.exists,
+        allocated_bytes: summary.as_ref().map(|size| size.allocated),
+        apparent_bytes: summary.as_ref().map(|size| size.apparent),
+        is_dir: meta.as_ref().map(|meta| meta.is_dir()),
+        is_symlink: meta.as_ref().map(|meta| meta.file_type().is_symlink()),
+        disposition: inspection.disposition.clone(),
+    }
+}
+
+#[derive(Serialize)]
+struct RuleVerificationReport {
+    rule_id: String,
+    owner: String,
+    kind: &'static str,
+    rule_risk: Risk,
+    effective_risk: Risk,
+    action: Option<CleanupAction>,
+    verified_on: String,
+    source: String,
+    reason: String,
+    paths: Vec<PathDetail>,
+}
+
+fn verify_rules(env: &Env, registry: &Registry) -> anyhow::Result<Vec<RuleVerificationReport>> {
+    if registry.rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = Config::load(&Config::path(env))
+        .map_err(|error| exit_with(exit_code::ERROR, format!("cannot verify rules: {error}")))?;
+    let mounts = MountTable::read()
+        .map_err(|error| exit_with(exit_code::ERROR, format!("cannot verify rules: {error}")))?;
+    let state = StateDir::new(env);
+    let mut reports = Vec::with_capacity(registry.rules.len());
+    for rule in &registry.rules {
+        let inspections = planner::inspect_rule(env, &config, registry, &mounts, &state, rule)
+            .map_err(plan_error)?;
+        reports.push(RuleVerificationReport {
+            rule_id: rule.id.clone(),
+            owner: rule.owner.clone(),
+            kind: rule.kind.as_str(),
+            rule_risk: rule.risk,
+            effective_risk: classify::effective_risk(rule),
+            action: classify::action_for(rule),
+            verified_on: rule.verified_on.clone(),
+            source: rule.source.clone(),
+            reason: rule.reason.clone(),
+            paths: inspections.iter().map(path_detail).collect(),
+        });
+    }
+    Ok(reports)
+}
+
 #[derive(Serialize)]
 struct InventoryReport {
     schema_version: u32,
@@ -356,12 +482,19 @@ struct InventoryReport {
     cleanup_rules: usize,
     protected_paths: usize,
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<Vec<RuleVerificationReport>>,
 }
 
 fn inventory(cli: &Cli, verify: bool) -> anyhow::Result<()> {
     let env = load_env()?;
     let registry = load_registry()?;
     let detected = detect_agents(&env, &registry);
+    let verification = if verify {
+        Some(verify_rules(&env, &registry)?)
+    } else {
+        None
+    };
 
     let base_roots = env
         .base_roots()
@@ -385,6 +518,7 @@ fn inventory(cli: &Cli, verify: bool) -> anyhow::Result<()> {
         cleanup_rules: registry.rules.len(),
         protected_paths: registry.protected.paths.len(),
         warnings: env.warnings.clone(),
+        verification,
     };
 
     if cli.json {
@@ -447,32 +581,44 @@ fn inventory(cli: &Cli, verify: bool) -> anyhow::Result<()> {
         output::kv("Protected paths", registry.protected.paths.len());
         output::kv("Protected name patterns", registry.protected.patterns.len());
 
-        if verify {
+        if let Some(rules) = &report.verification {
             output::section("Rule verification");
-            if registry.rules.is_empty() {
+            if rules.is_empty() {
                 println!(
                     "  No cleanup rules are registered yet. This is intentional: paths must be\n  verified on this machine before any Safe rule is added."
                 );
             } else {
-                for rule in &registry.rules {
+                for rule in rules {
+                    let action = rule
+                        .action
+                        .map(CleanupAction::as_str)
+                        .unwrap_or("none (never cleaned)");
                     println!(
-                        "  {} [{} / {}] verified {}",
-                        rule.id,
-                        rule.kind.as_str(),
-                        rule.risk.as_str(),
+                        "  {} [{} / rule {} / effective {} / {}] verified {}",
+                        rule.rule_id,
+                        rule.kind,
+                        rule.rule_risk.as_str(),
+                        rule.effective_risk.as_str(),
+                        action,
                         rule.verified_on
                     );
-                    match rule.resolved_paths(&env) {
-                        Ok(paths) => {
-                            for path in paths {
-                                println!(
-                                    "      {}  {}",
-                                    if path.exists() { "exists " } else { "missing" },
-                                    util::display_path(&path, &env.home)
-                                );
-                            }
-                        }
-                        Err(error) => println!("      invalid path: {error}"),
+                    println!(
+                        "      owner {}  source {}",
+                        rule.owner,
+                        util::sanitize_display(&rule.source)
+                    );
+                    for path in &rule.paths {
+                        let size = path
+                            .allocated_bytes
+                            .map(|bytes| format!("  ({})", util::format_bytes(bytes)))
+                            .unwrap_or_default();
+                        println!(
+                            "      {}  {}{}  -- {}",
+                            if path.exists { "exists " } else { "missing" },
+                            path.path_display,
+                            size,
+                            util::sanitize_display(&path.disposition)
+                        );
                     }
                 }
             }
@@ -774,6 +920,226 @@ fn disk(cli: &Cli, args: &DiskArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn plan(cli: &Cli, args: &PlanArgs) -> anyhow::Result<()> {
+    let env = load_env()?;
+    let registry = load_registry()?;
+    let config = Config::load(&Config::path(&env))
+        .map_err(|error| exit_with(exit_code::ERROR, error.to_string()))?;
+
+    if let Some(category) = &args.category
+        && PathKind::parse(category).is_none()
+    {
+        return Err(exit_with(
+            exit_code::USAGE,
+            format!(
+                "unknown category {category:?}; use cache, log, temp, config, data, session or extension"
+            ),
+        ));
+    }
+    if let Some(older_than) = &args.older_than
+        && planner::parse_age_duration(older_than).is_none()
+    {
+        return Err(exit_with(
+            exit_code::USAGE,
+            format!(
+                "invalid --older-than {older_than:?}; use a positive duration like 12h, 7d or 2w"
+            ),
+        ));
+    }
+    let options = PlanOptions {
+        category: args.category.clone(),
+        agent: args.agent.clone(),
+        older_than: args.older_than.clone(),
+        select_caution: args.select_caution,
+    };
+
+    let mounts = MountTable::read().map_err(|error| {
+        exit_with(
+            exit_code::ERROR,
+            format!("cannot read mount table: {error}"),
+        )
+    })?;
+    let state = StateDir::new(&env);
+    let _guard = state.lock("plan").map_err(state_lock_error)?;
+    let now = jiff::Timestamp::now();
+    let date = now.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
+    let plan_id = plans::allocate_plan_id(&state, date).map_err(store_error)?;
+    let plan = planner::build_plan(
+        &env, &config, &registry, &mounts, &state, &plan_id, now, &options,
+    )
+    .map_err(plan_error)?;
+    let envelope = PlanEnvelope::new(plan.clone()).map_err(store_error)?;
+    let saved = plans::save_plan(&state, &plan).map_err(store_error)?;
+
+    if cli.json {
+        output::json(&envelope)?;
+        return Ok(());
+    }
+
+    println!("Cleanup plan {}", plan.id);
+    output::kv("Created", &plan.created_at);
+    output::kv("Expires", &plan.expires_at);
+    output::kv("TTL", format!("{} hours", plan.ttl_hours));
+    output::kv("Registry", &plan.registry_version);
+    output::kv("Machine hash", &plan.machine_hash);
+    output::kv("Options", format_plan_options(&plan.options));
+
+    output::section("Candidates");
+    if plan.candidates.is_empty() {
+        println!("  (no cleanup candidates)");
+    } else {
+        let mut table = Table::new();
+        table.load_style(UTF8_FULL);
+        table.set_content_arrangement(ContentArrangement::Dynamic);
+        table.set_header(vec![
+            "Item", "Sel", "Risk", "Action", "Size", "Rule", "Path",
+        ]);
+        for candidate in &plan.candidates {
+            table.add_row(vec![
+                candidate.item_id.clone(),
+                if candidate.selected { "yes" } else { "no" }.to_string(),
+                candidate.risk.as_str().to_string(),
+                candidate.action.as_str().to_string(),
+                util::format_bytes(candidate.allocated_bytes),
+                candidate.rule_id.clone(),
+                candidate.path_display.clone(),
+            ]);
+        }
+        println!("{table}");
+        let unselected_caution = plan
+            .candidates
+            .iter()
+            .filter(|candidate| !candidate.selected && candidate.risk == Risk::Caution)
+            .count();
+        if unselected_caution > 0 {
+            println!(
+                "  {unselected_caution} Caution item(s) are unselected. Use --select-caution to select them (they are quarantined, never deleted)."
+            );
+        }
+    }
+
+    output::section("Totals");
+    println!(
+        "  candidates: {} ({})",
+        plan.totals.candidate_items,
+        util::format_bytes(plan.totals.candidate_allocated_bytes)
+    );
+    println!(
+        "  selected:   {} ({}) -- {} delete ({}), {} quarantine ({})",
+        plan.totals.selected_items,
+        util::format_bytes(plan.totals.selected_allocated_bytes),
+        plan.totals.selected_delete_items,
+        util::format_bytes(plan.totals.selected_delete_bytes),
+        plan.totals.selected_quarantine_items,
+        util::format_bytes(plan.totals.selected_quarantine_bytes)
+    );
+    println!("  unselected: {}", plan.totals.unselected_items);
+    println!("  preserved:  {}", plan.totals.preserved_items);
+    println!("  excluded:   {}", plan.totals.excluded_items);
+
+    if !plan.preserved.is_empty() {
+        output::section("Preserved (never candidates)");
+        for entry in &plan.preserved {
+            println!(
+                "  [{}] {} ({} / {})  {}",
+                entry.status.as_str(),
+                entry.rule_id,
+                entry.kind.as_str(),
+                entry.risk.as_str(),
+                entry.path_display
+            );
+            println!("      reason: {}", util::sanitize_display(&entry.reason));
+        }
+    }
+
+    if !plan.excluded.is_empty() {
+        output::section("Excluded");
+        for entry in &plan.excluded {
+            println!("  {}  {}", entry.rule_id, entry.path_display);
+            println!("      reason: {}", util::sanitize_display(&entry.reason));
+        }
+    }
+
+    if !plan.warnings.is_empty() {
+        output::section("Warnings");
+        for warning in &plan.warnings {
+            println!("  warning: {}", util::sanitize_display(warning));
+        }
+    }
+
+    output::section("Saved plan");
+    output::kv("File", util::display_path(&saved, &env.home));
+    println!();
+    println!("Next: sweep clean --plan {}", plan.id);
+    println!("      (review the plan above before applying anything)");
+    Ok(())
+}
+
+fn format_plan_options(options: &PlanOptions) -> String {
+    let mut parts = Vec::new();
+    if let Some(category) = &options.category {
+        parts.push(format!("category={}", util::sanitize_display(category)));
+    }
+    if let Some(agent) = &options.agent {
+        parts.push(format!("agent={}", util::sanitize_display(agent)));
+    }
+    if let Some(older_than) = &options.older_than {
+        parts.push(format!("older_than={}", util::sanitize_display(older_than)));
+    }
+    if options.select_caution {
+        parts.push("select_caution=true".to_string());
+    }
+    if parts.is_empty() {
+        "defaults (Safe only)".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[derive(Serialize)]
+struct LastPlanSummary {
+    id: String,
+    status: &'static str,
+    expires_at: Option<String>,
+    detail: Option<String>,
+}
+
+fn last_plan_summary(env: &Env, state: &StateDir) -> Option<LastPlanSummary> {
+    let id = match plans::resolve_latest_plan(state) {
+        Ok(id) => id,
+        Err(StoreError::NoPlans) => return None,
+        Err(error) => {
+            return Some(LastPlanSummary {
+                id: "unknown".to_string(),
+                status: "invalid",
+                expires_at: None,
+                detail: Some(error.to_string()),
+            });
+        }
+    };
+    match plans::load_plan(state, &id, env, jiff::Timestamp::now()) {
+        Ok(envelope) => Some(LastPlanSummary {
+            id,
+            status: "active",
+            expires_at: Some(envelope.plan.expires_at),
+            detail: None,
+        }),
+        Err(error) => {
+            let status = if matches!(error, StoreError::Stale(_)) {
+                "stale"
+            } else {
+                "invalid"
+            };
+            Some(LastPlanSummary {
+                id,
+                status,
+                expires_at: None,
+                detail: Some(error.to_string()),
+            })
+        }
+    }
+}
+
 fn dashboard(cli: &Cli) -> anyhow::Result<()> {
     let env = load_env()?;
     let registry = load_registry()?;
@@ -785,6 +1151,7 @@ fn dashboard(cli: &Cli) -> anyhow::Result<()> {
         .count();
     let state = StateDir::new(&env);
     let state_exists = state.root.exists();
+    let last_plan = last_plan_summary(&env, &state);
 
     if cli.json {
         output::json(&serde_json::json!({
@@ -796,6 +1163,7 @@ fn dashboard(cli: &Cli) -> anyhow::Result<()> {
             "residual_agents": residual,
             "cleanup_rules": registry.rules.len(),
             "state_exists": state_exists,
+            "last_plan": last_plan,
             "warnings": env.warnings,
         }))?;
         return Ok(());
@@ -815,6 +1183,23 @@ fn dashboard(cli: &Cli) -> anyhow::Result<()> {
             "not created yet".to_string()
         },
     );
+    match &last_plan {
+        Some(plan) => {
+            let expires = plan
+                .expires_at
+                .as_ref()
+                .map(|value| format!(", expires {value}"))
+                .unwrap_or_default();
+            output::kv(
+                "Last plan",
+                format!("{} ({}{expires})", plan.id, plan.status),
+            );
+            if let Some(detail) = &plan.detail {
+                println!("             {}", util::sanitize_display(detail));
+            }
+        }
+        None => output::kv("Last plan", "none"),
+    }
     if registry.rules.is_empty() {
         println!();
         println!("  Safe cleanup is not enabled yet: no verified cleanup rules are registered.");
@@ -824,7 +1209,7 @@ fn dashboard(cli: &Cli) -> anyhow::Result<()> {
     println!();
     println!("  Next: sweep inventory      (read-only)");
     println!("        sweep inventory --verify");
-    println!("        sweep disk --largest 20");
+    println!("        sweep plan           (build a cleanup plan; changes nothing)");
     println!("        sweep doctor");
     Ok(())
 }
@@ -1074,18 +1459,57 @@ fn doctor(cli: &Cli) -> anyhow::Result<()> {
         Err(error) => add("config", CheckStatus::Fail, error.to_string()),
     }
 
-    match Registry::load_embedded() {
-        Ok(registry) => add(
-            "registry",
+    let registry = match Registry::load_embedded() {
+        Ok(registry) => {
+            add(
+                "registry",
+                CheckStatus::Ok,
+                format!(
+                    "version {}: {} agents, {} cleanup rules",
+                    registry.version,
+                    registry.agents.len(),
+                    registry.rules.len()
+                ),
+            );
+            Some(registry)
+        }
+        Err(error) => {
+            add("registry", CheckStatus::Fail, error.to_string());
+            None
+        }
+    };
+
+    if let Some(registry) = &registry {
+        let today = jiff::ZonedDateTime::now().date();
+        for rule in &registry.rules {
+            if rule.risk != Risk::Safe {
+                continue;
+            }
+            if let Some(days) = days_since_verified(&rule.verified_on, today)
+                && days > 180
+            {
+                add(
+                    "registry age",
+                    CheckStatus::Warn,
+                    format!(
+                        "rule {} was verified {} days ago (over 180); re-verify it before relying on it",
+                        rule.id, days
+                    ),
+                );
+            }
+        }
+    }
+
+    match MountTable::read() {
+        Ok(table) => add(
+            "mount table",
             CheckStatus::Ok,
             format!(
-                "version {}: {} agents, {} cleanup rules",
-                registry.version,
-                registry.agents.len(),
-                registry.rules.len()
+                "/proc/self/mountinfo readable ({} mount points)",
+                table.entries().len()
             ),
         ),
-        Err(error) => add("registry", CheckStatus::Fail, error.to_string()),
+        Err(error) => add("mount table", CheckStatus::Fail, error.to_string()),
     }
 
     let visibility = proc::visibility();
@@ -1175,24 +1599,37 @@ fn explain(cli: &Cli, rule_id: &str) -> anyhow::Result<()> {
     let Some(rule) = registry.rule(rule_id) else {
         return Err(exit_with(
             exit_code::ERROR,
-            format!(
-                "unknown rule id {rule_id:?}. No cleanup rules are registered in this build yet."
-            ),
+            format!("unknown rule id {rule_id:?}. No cleanup rule is registered with that id."),
         ));
     };
-
-    let resolved = rule
-        .resolved_paths(&env)
+    let config = Config::load(&Config::path(&env))
         .map_err(|error| exit_with(exit_code::ERROR, error.to_string()))?;
+    let mounts = MountTable::read().map_err(|error| {
+        exit_with(
+            exit_code::ERROR,
+            format!("cannot read mount table: {error}"),
+        )
+    })?;
+    let state = StateDir::new(&env);
+    let inspections = planner::inspect_rule(&env, &config, &registry, &mounts, &state, rule)
+        .map_err(plan_error)?;
+    let paths: Vec<PathDetail> = inspections.iter().map(path_detail).collect();
+    let effective_risk = classify::effective_risk(rule);
+    let action = classify::action_for(rule);
+    let today = jiff::ZonedDateTime::now().date();
+    let age_days = days_since_verified(&rule.verified_on, today);
+    let reverify_warning = rule.risk == Risk::Safe && age_days.is_some_and(|days| days > 180);
 
     if cli.json {
         output::json(&serde_json::json!({
             "schema_version": 1,
+            "generated_at": util::now_rfc3339(),
             "rule": rule,
-            "resolved_paths": resolved.iter().map(|path| serde_json::json!({
-                "path": path.display().to_string(),
-                "exists": path.exists(),
-            })).collect::<Vec<_>>(),
+            "effective_risk": effective_risk,
+            "action": action,
+            "verified_age_days": age_days,
+            "reverify_warning": reverify_warning,
+            "paths": paths,
         }))?;
         return Ok(());
     }
@@ -1200,16 +1637,48 @@ fn explain(cli: &Cli, rule_id: &str) -> anyhow::Result<()> {
     println!("Rule {}", rule.id);
     output::kv("Owner", &rule.owner);
     output::kv("Kind", rule.kind.as_str());
-    output::kv("Risk", rule.risk.as_str());
-    output::kv("Verified", &rule.verified_on);
-    output::kv("Source", &rule.source);
-    output::kv("Reason", &rule.reason);
+    output::kv("Rule risk", rule.risk.as_str());
+    output::kv("Effective risk", effective_risk.as_str());
+    output::kv(
+        "Action",
+        action
+            .map(CleanupAction::as_str)
+            .unwrap_or("none (never cleaned)"),
+    );
+    output::kv(
+        "Verified",
+        format!(
+            "{} ({} days ago)",
+            rule.verified_on,
+            age_days
+                .map(|days| days.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        ),
+    );
+    output::kv("Source", util::sanitize_display(&rule.source));
+    output::kv("Reason", util::sanitize_display(&rule.reason));
     output::section("Resolved paths on this machine");
-    for path in resolved {
+    if paths.is_empty() {
+        println!("  (no paths)");
+    } else {
+        for path in &paths {
+            let size = path
+                .allocated_bytes
+                .map(|bytes| format!(", {}", util::format_bytes(bytes)))
+                .unwrap_or_default();
+            println!(
+                "  [{}] {}{}",
+                if path.exists { "exists " } else { "missing" },
+                path.path_display,
+                size
+            );
+            println!("      {}", util::sanitize_display(&path.disposition));
+        }
+    }
+    if reverify_warning {
+        println!();
         println!(
-            "  {}  {}",
-            if path.exists() { "exists " } else { "missing" },
-            util::display_path(&path, &env.home)
+            "  warning: this Safe rule was verified more than 180 days ago; re-verify it before relying on it."
         );
     }
     Ok(())
@@ -1335,4 +1804,46 @@ fn completions(shell: clap_complete::Shell) -> anyhow::Result<()> {
 #[allow(dead_code)]
 fn risk_label(risk: Risk) -> &'static str {
     risk.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_root_and_setuid_identities() {
+        assert!(identity_refusal(0, 0).is_some());
+        assert!(identity_refusal(1000, 0).is_some());
+        assert!(identity_refusal(0, 1000).is_some());
+        assert!(identity_refusal(1000, 1000).is_none());
+    }
+
+    #[test]
+    fn computes_days_since_verified() {
+        let today = "2026-12-21".parse::<jiff::civil::Date>().unwrap();
+        assert_eq!(days_since_verified("2026-12-21", today), Some(0));
+        assert_eq!(days_since_verified("2026-12-01", today), Some(20));
+        assert_eq!(days_since_verified("2027-01-01", today), Some(-11));
+        assert_eq!(days_since_verified("not-a-date", today), None);
+    }
+
+    #[test]
+    fn formats_plan_options_without_terminal_escapes() {
+        assert_eq!(
+            format_plan_options(&PlanOptions::default()),
+            "defaults (Safe only)"
+        );
+        let options = PlanOptions {
+            category: Some("cache".to_string()),
+            agent: Some("codex\n".to_string()),
+            older_than: Some("7d".to_string()),
+            select_caution: true,
+        };
+        let rendered = format_plan_options(&options);
+        assert!(rendered.contains("category=cache"));
+        assert!(rendered.contains("agent=codex\\n"));
+        assert!(rendered.contains("older_than=7d"));
+        assert!(rendered.contains("select_caution=true"));
+        assert!(!rendered.contains('\n'));
+    }
 }

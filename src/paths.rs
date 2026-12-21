@@ -22,6 +22,40 @@ pub enum PathError {
     ParentComponent(String),
 }
 
+const ALLOWED_PLACEHOLDERS: [&str; 5] = [
+    "HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// Structural validation for a path template without resolving it.
+pub fn validate_template(input: &str) -> Result<(), PathError> {
+    if input.trim().is_empty() {
+        return Err(PathError::Empty);
+    }
+    if contains_glob(input) {
+        return Err(PathError::Wildcard(input.to_string()));
+    }
+    if input.split('/').any(|component| component == "..") {
+        return Err(PathError::ParentComponent(input.to_string()));
+    }
+    let mut rest = input;
+    while let Some(index) = rest.find("${") {
+        let after = &rest[index + 2..];
+        let Some(end) = after.find('}') else {
+            return Err(PathError::UnterminatedPlaceholder(input.to_string()));
+        };
+        let name = &after[..end];
+        if !ALLOWED_PLACEHOLDERS.contains(&name) {
+            return Err(PathError::UnknownPlaceholder(name.to_string()));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
 /// Expand `~` and the supported `${XDG_*}`/`${HOME}` placeholders.
 pub fn expand_path(input: &str, env: &Env) -> Result<PathBuf, PathError> {
     if input.trim().is_empty() {
@@ -152,6 +186,24 @@ mod tests {
         assert!(matches!(
             expand_path("~/.cache/../ssh", &env),
             Err(PathError::ParentComponent(_))
+        ));
+    }
+
+    #[test]
+    fn validates_templates_without_env() {
+        assert!(validate_template("~/.cache/agent/thing").is_ok());
+        assert!(validate_template("${XDG_CACHE_HOME}/agent").is_ok());
+        assert!(matches!(
+            validate_template("${UNKNOWN}/x"),
+            Err(PathError::UnknownPlaceholder(_))
+        ));
+        assert!(matches!(
+            validate_template("${HOME/x"),
+            Err(PathError::UnterminatedPlaceholder(_))
+        ));
+        assert!(matches!(
+            validate_template("~/.cache/*"),
+            Err(PathError::Wildcard(_))
         ));
     }
 

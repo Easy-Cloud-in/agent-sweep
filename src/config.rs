@@ -171,15 +171,21 @@ impl Config {
                 message: "limits.quarantine_max_bytes must be greater than zero".to_string(),
             });
         }
-        self.exclusion_set()?;
+        self.build_exclusion_set(None)?;
         Ok(())
     }
 
-    /// Compile exclusions. They only ever remove candidates.
+    /// Compile exclusions using the process HOME. Prefer building
+    /// `Exclusions` with the resolved environment during planning.
     pub fn exclusion_set(&self) -> Result<GlobSet, ConfigError> {
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        self.build_exclusion_set(home.as_deref())
+    }
+
+    fn build_exclusion_set(&self, home: Option<&Path>) -> Result<GlobSet, ConfigError> {
         let mut builder = globset::GlobSetBuilder::new();
         for pattern in &self.exclude {
-            let expanded = expand_tilde(pattern);
+            let expanded = expand_tilde_with(pattern, home);
             let glob = globset::Glob::new(&expanded).map_err(|error| ConfigError::Glob {
                 pattern: pattern.clone(),
                 message: error.to_string(),
@@ -205,13 +211,20 @@ fn check_range(field: &'static str, value: u64, min: u64, max: u64) -> Result<()
     Ok(())
 }
 
-fn expand_tilde(pattern: &str) -> String {
+/// Expand a leading `~` in an exclusion pattern against `home`.
+pub fn expand_exclude_pattern(pattern: &str, home: &Path) -> String {
+    expand_tilde_with(pattern, Some(home))
+}
+
+fn expand_tilde_with(pattern: &str, home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return pattern.to_string();
+    };
+    let home = home.display();
     if pattern == "~" {
-        return std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+        return home.to_string();
     }
-    if let Some(rest) = pattern.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
+    if let Some(rest) = pattern.strip_prefix("~/") {
         return format!("{home}/{rest}");
     }
     pattern.to_string()

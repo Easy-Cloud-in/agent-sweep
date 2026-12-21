@@ -34,6 +34,8 @@ pub enum RegistryError {
         #[source]
         source: PathError,
     },
+    #[error("invalid protected registry entry {entry:?}: {message}")]
+    Protected { entry: String, message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
@@ -90,6 +92,36 @@ impl PathKind {
             PathKind::Session => "session",
             PathKind::Extension => "extension",
         }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "cache" => Some(PathKind::Cache),
+            "log" => Some(PathKind::Log),
+            "temp" => Some(PathKind::Temp),
+            "config" => Some(PathKind::Config),
+            "data" => Some(PathKind::Data),
+            "session" => Some(PathKind::Session),
+            "extension" => Some(PathKind::Extension),
+            _ => None,
+        }
+    }
+
+    pub fn all() -> &'static [PathKind] {
+        &[
+            PathKind::Cache,
+            PathKind::Log,
+            PathKind::Temp,
+            PathKind::Config,
+            PathKind::Data,
+            PathKind::Session,
+            PathKind::Extension,
+        ]
+    }
+
+    /// Protected kinds are inventory-only and can never become candidates.
+    pub fn is_never_cleaned(self) -> bool {
+        self.max_risk() == Risk::Protected
     }
 }
 
@@ -209,6 +241,8 @@ impl Registry {
             validate_rule(rule)?;
         }
 
+        validate_protected(&protected)?;
+
         Ok(Self {
             version: cleanup.version,
             agents: agent_file.agents,
@@ -223,16 +257,28 @@ impl Registry {
 }
 
 fn validate_rule(rule: &Rule) -> Result<(), RegistryError> {
-    if rule.id.trim().is_empty() || rule.owner.trim().is_empty() {
+    if !valid_identifier(&rule.id) {
         return Err(RegistryError::Rule {
             id: rule.id.clone(),
-            message: "id and owner must not be empty".to_string(),
+            message: "id must be a non-empty ASCII identifier [a-z0-9._-]".to_string(),
         });
     }
-    if rule.reason.trim().is_empty() || rule.source.trim().is_empty() {
+    if !valid_identifier(&rule.owner) {
         return Err(RegistryError::Rule {
             id: rule.id.clone(),
-            message: "reason and source must not be empty".to_string(),
+            message: "owner must be a non-empty ASCII identifier [a-z0-9._-]".to_string(),
+        });
+    }
+    if rule.reason.trim().is_empty() {
+        return Err(RegistryError::Rule {
+            id: rule.id.clone(),
+            message: "reason must not be empty".to_string(),
+        });
+    }
+    if !valid_source_url(&rule.source) {
+        return Err(RegistryError::Rule {
+            id: rule.id.clone(),
+            message: "source must be an http(s) URL".to_string(),
         });
     }
     if rule.paths.is_empty() {
@@ -253,12 +299,10 @@ fn validate_rule(rule: &Rule) -> Result<(), RegistryError> {
         });
     }
     for path in &rule.paths {
-        if paths::contains_glob(path) {
-            return Err(RegistryError::Rule {
-                id: rule.id.clone(),
-                message: format!("cleanup paths must be concrete (no globs): {path}"),
-            });
-        }
+        paths::validate_template(path).map_err(|error| RegistryError::Rule {
+            id: rule.id.clone(),
+            message: format!("invalid cleanup path {path:?}: {error}"),
+        })?;
     }
     let verified = jiff::civil::Date::from_str(rule.verified_on.trim()).map_err(|error| {
         RegistryError::Rule {
@@ -273,6 +317,54 @@ fn validate_rule(rule: &Rule) -> Result<(), RegistryError> {
         });
     }
     Ok(())
+}
+
+fn validate_protected(protected: &ProtectedRules) -> Result<(), RegistryError> {
+    for path in &protected.paths {
+        paths::validate_template(path).map_err(|error| RegistryError::Protected {
+            entry: path.clone(),
+            message: error.to_string(),
+        })?;
+    }
+    for pattern in &protected.patterns {
+        if pattern.trim().is_empty() {
+            return Err(RegistryError::Protected {
+                entry: pattern.clone(),
+                message: "protected name pattern must not be empty".to_string(),
+            });
+        }
+        globset::GlobBuilder::new(pattern)
+            .case_insensitive(true)
+            .literal_separator(true)
+            .build()
+            .map_err(|error| RegistryError::Protected {
+                entry: pattern.clone(),
+                message: error.to_string(),
+            })?;
+    }
+    Ok(())
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn valid_source_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed != value || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    rest.len() > 3 && !rest.starts_with('/')
 }
 
 #[cfg(test)]
@@ -293,5 +385,76 @@ mod tests {
         assert_eq!(PathKind::Log.max_risk(), Risk::Caution);
         assert_eq!(PathKind::Session.max_risk(), Risk::Protected);
         assert_eq!(PathKind::Config.max_risk(), Risk::Protected);
+    }
+
+    fn sample_rule(kind: PathKind, risk: Risk) -> Rule {
+        Rule {
+            id: "example.cache".to_string(),
+            owner: "example".to_string(),
+            kind,
+            paths: vec!["~/.cache/example".to_string()],
+            risk,
+            reason: "Regenerable cache.".to_string(),
+            verified_on: "2026-12-21".to_string(),
+            source: "https://example.com/docs/cache".to_string(),
+            min_age_days: 0,
+        }
+    }
+
+    #[test]
+    fn validates_rule_metadata_and_paths() {
+        assert!(validate_rule(&sample_rule(PathKind::Cache, Risk::Safe)).is_ok());
+        assert!(validate_rule(&sample_rule(PathKind::Log, Risk::Caution)).is_ok());
+        assert!(validate_rule(&sample_rule(PathKind::Session, Risk::Safe)).is_ok());
+
+        // Risk above the hard ceiling is rejected.
+        assert!(validate_rule(&sample_rule(PathKind::Cache, Risk::Caution)).is_err());
+        assert!(validate_rule(&sample_rule(PathKind::Log, Risk::High)).is_err());
+
+        let mut glob = sample_rule(PathKind::Cache, Risk::Safe);
+        glob.paths = vec!["~/.cache/example/*".to_string()];
+        assert!(validate_rule(&glob).is_err());
+
+        let mut future = sample_rule(PathKind::Cache, Risk::Safe);
+        future.verified_on = "2999-01-01".to_string();
+        assert!(validate_rule(&future).is_err());
+
+        let mut bad_source = sample_rule(PathKind::Cache, Risk::Safe);
+        bad_source.source = "not a url".to_string();
+        assert!(validate_rule(&bad_source).is_err());
+
+        let mut empty_reason = sample_rule(PathKind::Cache, Risk::Safe);
+        empty_reason.reason = "  ".to_string();
+        assert!(validate_rule(&empty_reason).is_err());
+
+        let mut bad_id = sample_rule(PathKind::Cache, Risk::Safe);
+        bad_id.id = "bad id".to_string();
+        assert!(validate_rule(&bad_id).is_err());
+    }
+
+    #[test]
+    fn validates_protected_entries() {
+        let mut rules = ProtectedRules {
+            paths: vec!["~/.ssh".to_string()],
+            patterns: vec!["id_rsa*".to_string(), ".env.*".to_string()],
+        };
+        validate_protected(&rules).unwrap();
+
+        rules.paths = vec!["~/.ssh/*".to_string()];
+        assert!(validate_protected(&rules).is_err());
+        rules.paths = vec!["~/.ssh".to_string()];
+        rules.patterns = vec!["[".to_string()];
+        assert!(validate_protected(&rules).is_err());
+        rules.patterns = vec!["  ".to_string()];
+        assert!(validate_protected(&rules).is_err());
+    }
+
+    #[test]
+    fn parses_path_kinds() {
+        assert_eq!(PathKind::parse("cache"), Some(PathKind::Cache));
+        assert_eq!(PathKind::parse("LOG"), Some(PathKind::Log));
+        assert_eq!(PathKind::parse("nope"), None);
+        assert!(PathKind::Session.is_never_cleaned());
+        assert!(!PathKind::Cache.is_never_cleaned());
     }
 }
