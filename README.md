@@ -134,8 +134,8 @@ make test                     # cargo test --locked
 make fmt                      # cargo fmt --all -- --check
 make clippy                   # clippy with -D warnings
 make check                    # fmt + clippy + tests
-make install                  # build and install into ~/.local/bin
-make install PREFIX=/path     # build and install into /path/bin (must be writable)
+make install                  # run scripts/install.sh (~/.local/bin)
+make install PREFIX=/path     # run scripts/install.sh into /path/bin (writable)
 make clean                    # cargo clean
 ```
 
@@ -158,8 +158,8 @@ make build
 sudo install -m 0755 target/release/sweep /usr/local/bin/sweep
 ```
 
-The release helper (`make release VERSION=... [PUSH=1] [ALLOW_DIRTY=1]` or
-`scripts/release.sh <version|major|minor|patch> [--push] [--allow-dirty]`)
+The release helper (`make release VERSION=... [PUSH=1] [ALLOW_DIRTY=1]`, which
+runs `scripts/release.sh <version|major|minor|patch> [--push] [--allow-dirty]`)
 refuses a dirty working tree by default, updates `Cargo.toml`, refreshes
 `Cargo.lock`, updates the README version badge, runs fmt/clippy/tests and a
 release build, verifies `sweep --version`, and commits

@@ -5,10 +5,8 @@ PREFIX ?= $(HOME)/.local
 build:
 	cargo build --release --locked
 
-install: build
-	install -d -m 0755 "$(PREFIX)/bin"
-	install -m 0755 target/release/sweep "$(PREFIX)/bin/sweep"
-	"$(PREFIX)/bin/sweep" --version
+install:
+	PREFIX="$(PREFIX)" ./scripts/install.sh
 
 test:
 	cargo test --locked
