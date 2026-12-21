@@ -1,0 +1,14 @@
+# agent-sweep local ignores
+
+# Local planning documents are not published in git or release zips.
+/plans/
+
+/target/
+**.rs.bk
+*.swp
+.DS_Store
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/

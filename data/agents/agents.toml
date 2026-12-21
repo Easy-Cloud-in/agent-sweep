@@ -1,0 +1,65 @@
+# Agent detection registry.
+#
+# This file intentionally contains detection metadata only. Cleanup paths are
+# added to data/rules/cleanup.toml only after they have been verified on a real
+# machine and have a `verified_on` date.
+
+[[agents]]
+id = "cursor"
+name = "Cursor"
+executables = ["cursor"]
+residual_names = ["cursor", "Cursor"]
+
+[[agents]]
+id = "claude-code"
+name = "Claude Code"
+executables = ["claude"]
+residual_names = ["claude", "claude-code", ".claude"]
+
+[[agents]]
+id = "codex"
+name = "Codex"
+executables = ["codex"]
+residual_names = ["codex", ".codex"]
+
+[[agents]]
+id = "gemini-cli"
+name = "Gemini CLI"
+executables = ["gemini"]
+residual_names = ["gemini", ".gemini"]
+
+[[agents]]
+id = "opencode"
+name = "OpenCode"
+executables = ["opencode"]
+residual_names = ["opencode"]
+
+[[agents]]
+id = "kiro"
+name = "Kiro"
+executables = ["kiro"]
+residual_names = ["kiro", "Kiro"]
+
+[[agents]]
+id = "windsurf"
+name = "Windsurf"
+executables = ["windsurf"]
+residual_names = ["windsurf", "Windsurf", "codeium"]
+
+[[agents]]
+id = "antigravity"
+name = "Antigravity"
+executables = ["antigravity"]
+residual_names = ["antigravity", "Antigravity"]
+
+[[agents]]
+id = "vscode"
+name = "Visual Studio Code"
+executables = ["code"]
+residual_names = ["Code", "vscode"]
+
+[[agents]]
+id = "vscodium"
+name = "VSCodium"
+executables = ["codium"]
+residual_names = ["VSCodium", "codium"]

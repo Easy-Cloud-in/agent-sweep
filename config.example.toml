@@ -1,0 +1,32 @@
+# agent-sweep configuration (restrict-only)
+#
+# This file can only narrow what is eligible for cleanup. It cannot disable
+# safety checks, add deletion roots, allow protected paths, or raise risk.
+# Unknown keys are rejected.
+
+schema_version = 1
+
+# Glob exclusions always win over cleanup rules.
+exclude = [
+  # "~/.cache/my-important-dir/**",
+]
+
+[retention]
+# Minimum 1. Used for Caution log/temp candidates only.
+logs_days = 30
+temp_days = 7
+
+[limits]
+# Plans stay valid for this many hours (1..=720).
+plan_ttl_hours = 24
+# Planning warns above this; cleanup refuses to exceed it without a new plan.
+max_cleanup_bytes = "20 GiB"
+# Quarantine directory size cap (same-filesystem renames only).
+quarantine_max_bytes = "5 GiB"
+# Interactive mode requires typing the plan ID above these thresholds.
+confirm_plan_id_over_bytes = "1 GiB"
+confirm_plan_id_over_items = 10
+
+[disabled]
+rules = []
+agents = []

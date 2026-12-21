@@ -1,0 +1,14 @@
+# Cleanup rules.
+#
+# IMPORTANT: Do not add a rule here until:
+#   1. the path has been verified on the target machine with
+#      `sweep inventory --verify`;
+#   2. the rule has a source URL and a `verified_on` date;
+#   3. the path kind and risk ceiling in docs/RULES.md are respected.
+#
+# Globs are not allowed in rule paths. Only concrete paths with ~ or ${XDG_*}
+# placeholders are accepted.
+
+schema_version = 1
+version = "0.1.0"
+rules = []

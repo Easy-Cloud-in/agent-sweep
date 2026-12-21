@@ -1,0 +1,41 @@
+# Hard-deny paths and filename patterns.
+#
+# These are enforced in addition to the code-level protected set. A candidate
+# that equals, contains, or is an ancestor of any protected path is disqualified.
+
+paths = [
+  "~/.ssh",
+  "~/.gnupg",
+  "~/.aws",
+  "~/.kube",
+  "~/.docker",
+  "~/.config/agent-sweep",
+  "~/.bashrc",
+  "~/.bash_profile",
+  "~/.profile",
+  "~/.zshrc",
+]
+
+patterns = [
+  "id_rsa*",
+  "id_ed25519*",
+  "id_ecdsa*",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  ".env",
+  ".env.*",
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".git",
+  "credentials*",
+  "auth.json",
+  "cookies",
+  "login data",
+  "keyrings",
+  "secrets*",
+  "tokens*",
+]
